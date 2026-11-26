@@ -2,7 +2,7 @@
 
 # Helpy
 
-Current version: **v1.4.5**.
+Current version: **v1.4.6**.
 
 A Windows utility for display controls, screenshots, audio recording, and local text files. Built with Python, native Windows APIs, and an HTML/CSS/JavaScript interface in pywebview.
 
@@ -20,6 +20,7 @@ A Windows utility for display controls, screenshots, audio recording, and local 
 - Clipboard formats explicitly excluding history are respected. Ordinary copied sensitive text can still enter history if its source provides no exclusion flag. No clipboard data is uploaded or logged.
 - Turning the feature off stops collection and restores normal Win+V behavior without deleting saved items. Use **Open history** in Settings or **Clipboard history** in the tray to manage saved entries while collection is off.
 - Brief clipboard contention is retried in the background for up to roughly 725 ms. A newer copy cancels the old capture attempt; persistent contention displays a capture error.
+- Helpy screenshot copies share a lock with history reads to prevent the two Helpy features competing for the clipboard. Screenshot clipboard retries are bounded to about 120 ms.
 - Collection uses Windows clipboard-change notifications, not keyboard shortcuts. **Ctrl+C, right-click Copy, and app or browser Copy buttons** are supported when they successfully write supported text or images to the Windows clipboard, including normal copies from Helpy Notepad. Only writes made by the history panel itself are suppressed to prevent capture loops. Apps must publish a supported text or image format and allow history collection.
 - The panel reuses unchanged cards and cached thumbnails, bounds concurrent thumbnail loading, and preserves scroll position and the current page during background updates. Selecting a search result waits until the pending search completes.
 - Formatting, copied file references, cloud sync, and OCR are not included. Closing Helpy releases its shortcut interception.
@@ -72,6 +73,7 @@ Region selection uses a white crosshair outlined in black for visibility against
 
 - Rebindable region and full-screen shortcuts; region capture defaults to `Win+Shift+S`.
 - Region capture reuses a selector initialized in the background. It passes the captured screen in memory instead of saving a temporary PNG and launching a separate process for each selection.
+- The selector requests topmost placement and foreground focus when opened. Windows can still reserve Win+Shift+S for Snipping Tool, depending on Windows settings and hook timing.
 - Fullscreen-game-aware capture: exclusive fullscreen uses an instant full-screen shot rather than a selection overlay.
 - Save screenshots to your chosen folder and copy them to the clipboard.
 - Optional notification and capture sound, with fullscreen sound controls.

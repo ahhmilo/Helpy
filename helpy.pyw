@@ -451,12 +451,20 @@ def copy_to_clipboard(img):
     k32.GlobalUnlock.argtypes = [ctypes.c_void_p]
     user32.SetClipboardData.restype = ctypes.c_void_p
     user32.SetClipboardData.argtypes = [wintypes.UINT, ctypes.c_void_p]
-    for _ in range(20):
-        if user32.OpenClipboard(None):
-            break
-        time.sleep(0.05)
-    else:
-        return False
+    clipboard_lock = getattr(CLIPBOARD, 'io_lock', None) if CLIPBOARD else None
+    if clipboard_lock:
+        clipboard_lock.acquire()
+    try:
+        for _ in range(8):
+            if user32.OpenClipboard(None):
+                break
+            time.sleep(0.015)
+        else:
+            return False
+    except Exception:
+        if clipboard_lock:
+            clipboard_lock.release()
+        raise
     try:
         user32.EmptyClipboard()
         h = k32.GlobalAlloc(0x0042, len(data))
@@ -466,6 +474,8 @@ def copy_to_clipboard(img):
         return True
     finally:
         user32.CloseClipboard()
+        if clipboard_lock:
+            clipboard_lock.release()
 
 
 def save_image(img, path, fmt="png", quality=92):
@@ -1324,7 +1334,7 @@ HK.update(load_settings())
 
 
 # --- updater ---------------------------------------------------------------
-APP_VERSION = "1.4.5"          # source version for the next user-published release
+APP_VERSION = "1.4.6"          # source version for the next user-published release
 UPDATE_REPO = "ahhmilo/Helpy"
 UPD = {"info": None, "busy": False}
 

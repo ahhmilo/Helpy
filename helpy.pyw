@@ -335,6 +335,9 @@ import base64, datetime, io, subprocess, tempfile, threading, time
 from helpy_capture import RegionSelector
 from helpy_ipc import FileOpenServer
 from helpy_clipboard import ClipboardService
+from helpy_emoji_panel import EmojiWebPanel
+from pathlib import Path
+EMOJI = None
 CLIPBOARD = None
 
 REGION_SELECTOR = RegionSelector()
@@ -346,6 +349,8 @@ SETTINGS_FILE = os.path.join(os.path.dirname(PRESET_FILE), "settings.json")
 DEF_SETTINGS = {
     "enabled": True,
     "game_mode": True,
+    "region_scope": "all",
+    "region_monitors": [],
     "notify": True,
     "lite": False,
     "animations": True,
@@ -357,8 +362,11 @@ DEF_SETTINGS = {
     "cursor_style": "line",
     "syntax": True,
     "theme": "auto",
+    "clipboard_theme": "auto",
+    "emoji_theme": "auto",
     "audio_device": "",
     "clipboard_enabled": False,
+    "emoji_enabled": False,
     "clipboard_limit": 100,
     "gallery_sort": "new",
     "img_format": "png",
@@ -392,6 +400,9 @@ def load_settings():
     for key in ("animations", "smooth_scroll", "smooth_caret", "blur", "shadows"):
         if key not in stored:
             s[key] = not bool(stored.get("lite", False))
+    for key in ('clipboard_theme', 'emoji_theme'):
+        if key not in stored:
+            s[key] = s.get('theme', 'auto')
     return s
 
 
@@ -403,6 +414,9 @@ def save_settings(s):
     HK = dict(s)
     if CLIPBOARD:
         CLIPBOARD.configure(s)
+    if EMOJI:
+        EMOJI.enabled = bool(s.get('emoji_enabled', False))
+        EMOJI.theme = s.get('emoji_theme', s.get('theme', 'auto'))
     return s
 
 
@@ -451,7 +465,7 @@ def copy_to_clipboard(img):
     k32.GlobalUnlock.argtypes = [ctypes.c_void_p]
     user32.SetClipboardData.restype = ctypes.c_void_p
     user32.SetClipboardData.argtypes = [wintypes.UINT, ctypes.c_void_p]
-    clipboard_lock = getattr(CLIPBOARD, 'io_lock', None) if CLIPBOARD else None
+    clipboard_lock = CLIPBOARD.native.io_lock if CLIPBOARD else None
     if clipboard_lock:
         clipboard_lock.acquire()
     try:
@@ -460,6 +474,8 @@ def copy_to_clipboard(img):
                 break
             time.sleep(0.015)
         else:
+            if clipboard_lock:
+                clipboard_lock.release()
             return False
     except Exception:
         if clipboard_lock:
@@ -488,9 +504,9 @@ def save_image(img, path, fmt="png", quality=92):
         img.save(path, "PNG", compress_level=1)  # same pixels, less CPU before the file is ready
 
 
-def save_shot(img, folder):
+def save_shot(img, folder, cfg=None):
     os.makedirs(folder, exist_ok=True)
-    cfg = load_settings()
+    cfg = cfg if cfg is not None else load_settings()
     fmt = cfg.get("img_format", "png")
     fmt = fmt if fmt in ("png", "jpg", "webp") else "png"
     ext = "." + fmt
@@ -519,6 +535,36 @@ def monitor_rect():
     user32.GetMonitorInfoW(user32.MonitorFromPoint(pt, 2), ctypes.byref(mi))
     r = mi.rcMonitor
     return r.left, r.top, r.right, r.bottom
+
+
+def focused_monitor_rect():
+    """Use the monitor containing most of the foreground window, including desktop."""
+    hwnd = user32.GetForegroundWindow()
+    if hwnd:
+        mi = MONITORINFO()
+        mi.cbSize = ctypes.sizeof(mi)
+        if user32.GetMonitorInfoW(user32.MonitorFromWindow(hwnd, 2), ctypes.byref(mi)):
+            r = mi.rcMonitor
+            return r.left, r.top, r.right, r.bottom
+    return monitor_rect()
+
+
+def capture_monitors():
+    result = []
+    callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, ctypes.c_void_p, ctypes.c_void_p,
+                                      ctypes.POINTER(wintypes.RECT), wintypes.LPARAM)
+    class INFOEX(ctypes.Structure):
+        _fields_ = MONITORINFO._fields_ + [("szDevice", wintypes.WCHAR * 32)]
+    @callback_type
+    def visit(handle, dc, rect, data):
+        info = INFOEX()
+        info.cbSize = ctypes.sizeof(info)
+        if user32.GetMonitorInfoW(handle, ctypes.cast(ctypes.byref(info), ctypes.POINTER(MONITORINFO))):
+            r = info.rcMonitor
+            result.append(dict(id=info.szDevice, rect=(r.left, r.top, r.right, r.bottom), primary=bool(info.dwFlags & 1)))
+        return True
+    user32.EnumDisplayMonitors(None, None, visit, 0)
+    return result
 
 
 def open_gallery(path):
@@ -610,13 +656,20 @@ def grab_dx(rect):
         l, t, r, b = rect
         idx = next((i for i, d in enumerate(list_devices()) if _dev_pos(d["name"]) == (l, t)), 0)
         cam = _DX.get(idx) or _DX.setdefault(idx, dxcam.create(output_idx=idx, output_color="RGB"))
-        for _ in range(12):
+        # A static desktop may not produce a new DXGI frame. Request the
+        # current frame when supported to avoid waiting through the retry loop.
+        try:
+            fr = cam.grab(new_frame_only=False)
+        except TypeError:
             fr = cam.grab()
+        for attempt in range(3):
             if fr is not None:
                 if fr.shape[1] == r - l and fr.shape[0] == b - t:
                     return Image.fromarray(fr)
                 return None
-            time.sleep(0.03)
+            if attempt < 2:
+                time.sleep(0.01)
+                fr = cam.grab()
     except Exception:
         _DX.clear()
     return None
@@ -956,8 +1009,30 @@ def take(kind):
         excl = bool(cfg.get("game_mode", True)) and is_exclusive_fullscreen()  # only these can't take an overlay
         vx, vy = user32.GetSystemMetrics(76), user32.GetSystemMetrics(77)
         if kind == "region" and not excl:
-            img = ImageGrab.grab(all_screens=True)
-            region = REGION_SELECTOR.select(img, vx, vy)
+            monitors = capture_monitors()
+            scope = cfg.get('region_scope', 'all')
+            if scope == 'focused':
+                allowed = [focused_monitor_rect()]
+            elif scope == 'selected':
+                allowed = [m['rect'] for m in monitors if m['id'] in cfg.get('region_monitors', [])]
+                if not allowed:
+                    allowed = [focused_monitor_rect()]
+            else:
+                allowed = [m['rect'] for m in monitors]
+            if not allowed:
+                allowed = [focused_monitor_rect()]
+            left, top = min(r[0] for r in allowed), min(r[1] for r in allowed)
+            right, bottom = max(r[2] for r in allowed), max(r[3] for r in allowed)
+            img = ImageGrab.grab(bbox=(left, top, right, bottom), all_screens=True)
+            if scope == 'selected':
+                # Excluded displays must never appear in the selection.
+                from PIL import Image, ImageDraw
+                masked = Image.new('RGB', img.size)
+                for l, t, r, b in allowed:
+                    box = (l-left, t-top, r-left, b-top)
+                    masked.paste(img.crop(box), box[:2])
+                img = masked
+            region = REGION_SELECTOR.select(img, left, top, allowed if scope != 'all' else None)
             if region is None:
                 return
             x, y, w, h = region
@@ -965,15 +1040,23 @@ def take(kind):
         else:
             # full-screen capture, and "region" while an exclusive-fullscreen game has focus: no overlay
             # window, so the game never loses focus
-            rect = fs or monitor_rect()
+            rect = focused_monitor_rect()
             shot = grab_dx(rect)
             if shot is None:
                 l, t, r, b = rect
                 shot = ImageGrab.grab(all_screens=True).crop((l - vx, t - vy, r - vx, b - vy))
         copy_to_clipboard(shot)
-        path = save_shot(shot, cfg["folder"])
+        path = save_shot(shot, cfg["folder"], cfg)
         add_unseen(path)
-        update_badge()
+        # Badge and gallery updates can involve the webview and filesystem.
+        # Let capture finish without waiting for those UI calls.
+        def refresh_capture_ui():
+            update_badge()
+            try:
+                WINDOW.evaluate_js("galleryRefresh()")
+            except Exception:
+                pass
+        threading.Thread(target=refresh_capture_ui, name='Helpy capture refresh', daemon=True).start()
         in_fs = bool(in_fs) or excl  # exclusive fullscreen counts as fullscreen even if the window check missed it
         loud = (cfg.get("sound", True) and not (in_fs and cfg.get("quiet_fullscreen"))
                 and (in_fs or not cfg.get("sound_fs_only")))
@@ -981,10 +1064,6 @@ def take(kind):
             play_sound()
         if not in_fs and cfg.get("notify", True):  # a popup would pull a fullscreen game back to the desktop
             notify(path)
-        try:
-            WINDOW.evaluate_js("galleryRefresh()")
-        except Exception:
-            pass
     except Exception as e:
         print("screenshot failed:", e, file=sys.stderr)
     finally:
@@ -1285,6 +1364,8 @@ def _hook(code, wparam, lparam):
             k = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
             if not k.flags & 0x10:  # ignore injected keys, including our own
                 isdown, isup = wparam in (0x100, 0x104), wparam in (0x101, 0x105)
+                if EMOJI and k.vkCode in (0xbe, 0xba) and EMOJI.handle_key(k.vkCode, isdown, isup, _mods()):
+                    return 1
                 if CLIPBOARD and k.vkCode == 0x56 and CLIPBOARD.handle_key(k.vkCode, isdown, isup, _mods()):
                     return 1
                 if not HK.get("enabled"):
@@ -1334,7 +1415,7 @@ HK.update(load_settings())
 
 
 # --- updater ---------------------------------------------------------------
-APP_VERSION = "1.4.6"          # source version for the next user-published release
+APP_VERSION = "1.5.0"          # source version for the next user-published release
 UPDATE_REPO = "ahhmilo/Helpy"
 UPD = {"info": None, "busy": False}
 
@@ -1609,6 +1690,8 @@ def restart_app(confirmed=False):
 
 
 class Api:
+    def capture_monitors(self):
+        return capture_monitors()
     def clipboard_open(self):
         if CLIPBOARD:
             CLIPBOARD.open()
@@ -1706,15 +1789,19 @@ class Api:
     def set_settings(self, s):
         cur = load_settings()
         cur["enabled"] = bool(s.get("enabled", True))
+        cur["emoji_enabled"] = bool(s.get("emoji_enabled", cur.get("emoji_enabled", False)))
         cur["region"] = clean_bind(s.get("region", {}))
         cur["full"] = clean_bind(s.get("full", {}))
         cur["game_mode"] = bool(s.get("game_mode", True))
+        cur['region_scope'] = s.get('region_scope') if s.get('region_scope') in ('all', 'focused', 'selected') else 'all'
+        cur['region_monitors'] = [str(x) for x in s.get('region_monitors', []) if isinstance(x, str)][:32]
         cur["notify"] = bool(s.get("notify", True))
         cur["lite"] = bool(s.get("lite", False))
         for key in ("animations", "smooth_scroll", "smooth_caret", "blur", "shadows", "cursor_blink", "syntax"):
             cur[key] = bool(s.get(key, cur[key]))
         cur["cursor_style"] = s.get("cursor_style") if s.get("cursor_style") in ("line", "block", "underline") else "line"
-        cur["theme"] = s.get("theme") if s.get("theme") in ("auto", "light", "dark") else "auto"
+        for key in ('theme', 'clipboard_theme', 'emoji_theme'):
+            cur[key] = s.get(key) if s.get(key) in ('auto', 'light', 'dark', 'amoled') else cur.get(key, 'auto')
         cur["audio_device"] = str(s.get("audio_device", ""))[:200]
         cur["clipboard_enabled"] = bool(s.get("clipboard_enabled", cur.get("clipboard_enabled", False)))
         limit = s.get("clipboard_limit", cur.get("clipboard_limit", 100))
@@ -2079,6 +2166,16 @@ aside{padding-left:4px;padding-right:24px}
 ::-webkit-scrollbar{width:16px}::-webkit-scrollbar-track{background:transparent}::-webkit-scrollbar-thumb{background:var(--card2);border-radius:99px;border:5px solid transparent;background-clip:padding-box;min-height:48px}::-webkit-scrollbar-thumb:hover{background:var(--mu);background-clip:padding-box}
 .seg{position:relative;display:none;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);background:var(--card);border-radius:11px;padding:3px;margin-bottom:16px}
 .seg .thumb{position:absolute;top:3px;bottom:3px;left:3px;width:calc((100% - 6px)/var(--n));background:var(--card2);border-radius:8px;transform:translateX(calc(var(--i)*100%));transition:transform .45s var(--spring)}
+.settings-choice{padding:16px 18px;box-sizing:border-box}
+.settings-choice .choice-heading{font-weight:500;line-height:24px}
+.settings-choice .seg{width:100%;margin:12px 0 0;grid-template-columns:repeat(3,minmax(0,1fr))}
+.settings-choice .sg{display:flex;align-items:center;justify-content:center;text-align:center;min-height:36px;padding:7px 4px;white-space:nowrap}
+.settings-choice .note{margin:12px 0 0;line-height:1.45}
+.settings-choice .choice-row{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:36px;font-weight:500}
+.settings-choice #regionMonitorList .sl{display:flex;align-items:center;justify-content:space-between;padding:10px 0}
+#regionScopeSeg{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));align-items:stretch;width:100%;margin:12px auto 0;padding:3px;box-sizing:border-box}
+#regionScopeSeg .sg{display:flex;align-items:center;justify-content:center;text-align:center;min-width:0;min-height:36px;padding:7px 2px;line-height:16px;white-space:normal;overflow-wrap:anywhere;font-size:12px}
+#regionScopeSeg .thumb{pointer-events:none}
 .sg{position:relative;min-width:0;background:none;padding:7px 10px;font-weight:500;color:var(--mu);transition:color .2s}.sg.on{color:var(--tx)}
 #hero{background:var(--card);border-radius:24px;padding:26px 28px;margin-bottom:22px}
 #hero.pop{animation:pop .5s var(--spring)}@keyframes pop{from{transform:scale(.97);opacity:.6}to{transform:none;opacity:1}}
@@ -2256,6 +2353,12 @@ body.smoothcar .form input,body.smoothcar #edhex,body.smoothcar input[type=text]
 /* ---- theme override (Auto = follow Windows) ---- */
 :root[data-theme=dark]{color-scheme:dark;--bg:#1c1c1e;--card:#2c2c2e;--card2:#3a3a3c;--sep:rgba(255,255,255,.08);--tx:#f5f5f7;--mu:#98989f;--ac:#0a84ff;--ok:#30d158;--bad:#ff453a;--hv:rgba(255,255,255,.09)}
 :root[data-theme=light]{color-scheme:light;--bg:#f2f2f7;--card:#fff;--card2:#e9e9ee;--sep:rgba(0,0,0,.08);--tx:#1d1d1f;--mu:#6e6e73;--ac:#007aff;--ok:#34c759;--bad:#ff3b30;--hv:rgba(0,0,0,.06)}
+:root[data-theme=amoled]{color-scheme:dark;--bg:#000;--card:#141414;--card2:#242424;--sep:rgba(255,255,255,.1);--tx:#f5f5f7;--mu:#a1a1aa;--ac:#0a84ff;--ok:#30d158;--bad:#ff453a;--hv:rgba(255,255,255,.09)}
+#regionScopeSeg .sg{min-height:46px;padding:7px 5px;line-height:1.3;overflow-wrap:normal;word-break:normal;white-space:normal;text-wrap:balance;border-radius:8px}
+#regionScopeSeg .sg::before{display:none}
+#regionScopeSeg .sg:not(.on):hover{background:var(--hv)}
+#nav{width:730px;max-width:calc(100vw - 245px);grid-template-columns:repeat(6,minmax(0,1fr))}
+.personal-theme .seg{display:grid;--n:4;grid-template-columns:repeat(4,minmax(0,1fr));margin:10px 0 0}
 .tflip *:not(.thumb),.tflip *:before,.tflip *:after{transition:background-color .35s,color .35s,border-color .35s,fill .35s,stroke .35s!important}
 /* ---- gallery: search, sort, select ---- */
 .gbar{display:flex;align-items:center;gap:10px;margin:0 0 16px;flex-wrap:wrap}.gbar b{font-weight:600}
@@ -2316,7 +2419,7 @@ body.smoothcar .form input,body.smoothcar #edhex,body.smoothcar input[type=text]
 .climp{background:color-mix(in srgb,var(--bad) 18%,transparent);color:var(--bad);border-radius:99px;padding:2px 9px;font-size:11px;font-weight:600}
 
 /* ---- 4 tabs ---- */
-#nav{width:620px;max-width:calc(100vw - 280px);grid-template-columns:repeat(5,minmax(0,1fr));flex-shrink:0}#nav .sg{padding-inline:6px;font-size:13px}
+#nav{width:730px;max-width:calc(100vw - 245px);grid-template-columns:repeat(6,minmax(0,1fr));flex-shrink:0}#nav .sg{padding-inline:4px;font-size:13px}
 .recdot{display:none;width:8px;height:8px;border-radius:50%;background:#ff453a;margin-left:7px;vertical-align:middle;animation:recp 1.2s ease-in-out infinite}
 .recdot.on{display:inline-block}
 @keyframes recp{50%{opacity:.35;transform:scale(.8)}}
@@ -2346,7 +2449,7 @@ body.smoothcar .form input,body.smoothcar #edhex,body.smoothcar input[type=text]
 <div id="app">
  <header>
   <div id="drag" class="pywebview-drag-region"><img src="__HELPY_LOGO_URI__" alt="" draggable="false">Helpy</div>
-  <div class="seg" id="nav" style="--n:5;--i:0"><div class="thumb"></div><button class="sg on" onclick="page(0)">Display</button><button class="sg" onclick="page(1)">Screenshots<b class="badge" id="badge"></b></button><button class="sg" onclick="page(2)">Audio<b class="recdot" id="recdot"></b></button><button class="sg" onclick="page(3)">Notepad</button><button class="sg" onclick="page(4)">Settings</button></div>
+  <div class="seg" id="nav" style="--n:6;--i:0"><div class="thumb"></div><button class="sg on" onclick="page(0)">Display</button><button class="sg" onclick="page(1)">Screenshots<b class="badge" id="badge"></b></button><button class="sg" onclick="page(2)">Audio<b class="recdot" id="recdot"></b></button><button class="sg" onclick="page(3)">Notepad</button><button class="sg" onclick="page(4)">Settings</button><button class="sg" onclick="page(5)">Personalization</button></div>
   <div class="pywebview-drag-region" style="flex:1;height:100%" ondblclick="maxi()"></div>
   <button class="wb" onclick="mini()" title="Minimize" aria-label="Minimize"><svg width="12" height="12" viewBox="0 0 12 12"><path d="M1 6h10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button>
   <button class="wb" id="wmax" onclick="maxi()" title="Maximize" aria-label="Maximize"><svg id="wmaxi" width="12" height="12" viewBox="0 0 12 12"><rect x="1.5" y="1.5" width="9" height="9" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></button>
@@ -2395,6 +2498,11 @@ body.smoothcar .form input,body.smoothcar #edhex,body.smoothcar input[type=text]
    <div class="grp"><div class="pre" style="cursor:default"><div style="min-width:0"><b>Folder</b><small id="sfolder" style="word-break:break-all"></small></div></div></div>
    <div class="form" style="margin-top:10px"><button class="btn sec full" onclick="chooseFolder()">Choose folder</button></div>
    <h3>Saved images</h3>
+   <div class="grp settings-choice" style="max-width:640px;margin-bottom:16px">
+    <div class="choice-heading" id="regionScopeLabel">Region capture monitors</div>
+    <div class="seg" id="regionScopeSeg" role="group" aria-labelledby="regionScopeLabel" style="display:grid;--n:3;--i:0"><div class="thumb" aria-hidden="true"></div><button class="sg" data-scope="all" onclick="saveRegionScope('all')">All monitors</button><button class="sg" data-scope="focused" onclick="saveRegionScope('focused')">Focused</button><button class="sg" data-scope="selected" onclick="saveRegionScope('selected')">Choose monitors</button></div>
+    <div id="regionMonitorList"></div><p class="note">Full screen captures the monitor with the focused window. Region capture can span the enabled monitors.</p>
+   </div>
    <div class="grp" style="max-width:640px">
     <div class="sl"><div><span>Format</span></div><div class="seg" id="fmtSeg" style="display:grid;--n:3;--i:0;margin:10px 0 0"><div class="thumb"></div><button class="sg on" onclick="setFmt('png')">PNG</button><button class="sg" onclick="setFmt('jpg')">JPG</button><button class="sg" onclick="setFmt('webp')">WebP</button></div><p class="note" id="fmtnote" style="margin:10px 0 0"></p></div>
     <div class="sl" id="qrow"><div><span>Quality</span><output id="o_q"></output></div><input type="range" id="s_q" min="50" max="100" step="1" oninput="qLive(this)" onchange="setQ(this.value)"></div>
@@ -2462,10 +2570,6 @@ body.smoothcar .form input,body.smoothcar #edhex,body.smoothcar input[type=text]
     <div class="sl"><div><span>Sound</span><output id="s_sname"></output></div><div class="kr"><button class="mod" onclick="testSound()">Play</button><button class="mod" onclick="pickSound()">Choose file…</button><button class="mod" onclick="resetSound()">Use default</button></div></div>
     <div class="sl"><div><span>Fullscreen apps: stay silent</span><label class="sw"><input type="checkbox" id="s_quiet" onchange="snd('quiet')"><i></i></label></div><p class="note" style="margin:8px 0 0">No sound while a game or other fullscreen app has focus. There is never a popup there either, so you get no feedback at all, but the shot is still copied and saved.</p></div>
    </div>
-   <h3 style="margin-top:22px">Appearance</h3>
-   <div class="grp" style="max-width:640px">
-    <div class="sl"><div><span>Theme</span></div><div class="seg" id="themeSeg" style="display:grid;--n:3;--i:0;margin:10px 0 0"><div class="thumb"></div><button class="sg on" onclick="setTheme('auto')">Auto</button><button class="sg" onclick="setTheme('light')">Light</button><button class="sg" onclick="setTheme('dark')">Dark</button></div><p class="note" style="margin:10px 0 0">Auto follows your Windows light/dark setting. Pick Light or Dark to override it.</p></div>
-   </div>
    <h3 style="margin-top:22px">Performance</h3>
    <div class="grp" style="max-width:640px">
     <div class="sl"><div><span>Low-end preset</span><button class="mod" onclick="lowEndPreset()">Turn off visual effects</button></div><p class="note" style="margin:8px 0 0">Each effect can also be controlled individually below.</p></div>
@@ -2475,8 +2579,20 @@ body.smoothcar .form input,body.smoothcar #edhex,body.smoothcar input[type=text]
     <div class="sl"><div><span>Background blur</span><label class="sw"><input type="checkbox" id="s_blur" onchange="saveEffects()"><i></i></label></div></div>
     <div class="sl"><div><span>Shadows</span><label class="sw"><input type="checkbox" id="s_shadows" onchange="saveEffects()"><i></i></label></div></div>
    </div>
+   <h3 style="margin-top:22px">Emoji picker</h3>
+   <div class="grp settings-choice" style="max-width:640px">
+    <div class="choice-row"><span>Enable Helpy emoji picker</span><label class="sw"><input type="checkbox" id="s_emoji" onchange="saveEmoji()"><i></i></label></div>
+    <p class="note">Open with Win+. or Win+; while Helpy is running. Search or browse emojis, and right-click one to add it to Favorites. Windows may reserve these shortcuts.</p>
+   </div>
    <h3 style="margin-top:22px">Clipboard history</h3>
-   <div class="sl"><div><span>Enable clipboard history (Win+V)</span><label class="sw"><input type="checkbox" id="s_clipboard" onchange="saveClipboard()"><i></i></label></div><p class="note">Keep text and images copied with Ctrl+C, right-click Copy, or app and browser Copy buttons. Use Helpy for Win+V while it runs. Turning this off stops collection and leaves saved history intact.</p><div><span id="clipboardLimitLabel">Recent items</span><button class="btn sec" onclick="openClipboard()">Open history</button></div><div class="seg" id="clipboardLimitSeg" role="group" aria-labelledby="clipboardLimitLabel" style="display:grid;--n:3;--i:1;margin:10px 0 0"><div class="thumb" aria-hidden="true"></div><button class="sg" data-limit="25" onclick="saveClipboard(25)">25 items</button><button class="sg on" data-limit="100" onclick="saveClipboard(100)">100 items</button><button class="sg" data-limit="500" onclick="saveClipboard(500)">500 items</button></div><p class="note">Pinned items stay until deleted. Storage is limited to 200 MB; items to 20 MB. Clear saved items from the history panel.</p><p class="note" id="s_clipboard_status" role="status"></p></div>
+   <div class="grp settings-choice" style="max-width:640px">
+    <div class="choice-row"><span>Enable clipboard history (Win+V)</span><label class="sw"><input type="checkbox" id="s_clipboard" onchange="saveClipboard()"><i></i></label></div>
+    <p class="note">Keep copied text and images locally. Turning this off stops collection and keeps saved history.</p>
+    <div class="choice-row" style="margin-top:14px"><span id="clipboardLimitLabel">Recent items</span><button class="btn sec" onclick="openClipboard()">Open history</button></div>
+    <div class="seg" id="clipboardLimitSeg" role="group" aria-labelledby="clipboardLimitLabel" style="display:grid;--n:3;--i:1"><div class="thumb" aria-hidden="true"></div><button class="sg" data-limit="25" onclick="saveClipboard(25)">25 items</button><button class="sg on" data-limit="100" onclick="saveClipboard(100)">100 items</button><button class="sg" data-limit="500" onclick="saveClipboard(500)">500 items</button></div>
+    <p class="note">Pinned items stay until deleted. Storage is limited to 200 MB and items to 20 MB.</p>
+    <p class="note" id="s_clipboard_status" role="status"></p>
+   </div>
    <h3 style="margin-top:22px">Notepad</h3>
    <div class="grp" style="max-width:640px">
     <div class="sl"><div><span>Syntax highlighting</span><label class="sw"><input type="checkbox" id="s_syntax" onchange="saveEffects()"><i></i></label></div></div>
@@ -2492,6 +2608,15 @@ body.smoothcar .form input,body.smoothcar #edhex,body.smoothcar input[type=text]
    <div class="grp" style="max-width:640px">
     <div class="sl"><div><span>What's new in each version</span><button class="mod" id="clogbtn" onclick="toggleClog()">Show changelog</button></div><div id="clog"></div></div>
    </div>
+  </main>
+ </div>
+ <div id="personal" class="page" style="grid-template-columns:1fr">
+  <main>
+   <div class="gt" style="margin:4px 0 18px">Personalization</div>
+   <p class="note" style="margin:0 0 16px">Choose a separate theme for each Helpy window. Auto follows Windows.</p>
+   <div class="grp settings-choice personal-theme" style="max-width:640px"><div class="choice-heading">Helpy app</div><div class="seg" id="themeSeg"></div></div>
+   <div class="grp settings-choice personal-theme" style="max-width:640px;margin-top:12px"><div class="choice-heading">Clipboard history</div><div class="seg" id="clipboardThemeSeg"></div></div>
+   <div class="grp settings-choice personal-theme" style="max-width:640px;margin-top:12px"><div class="choice-heading">Emoji picker</div><div class="seg" id="emojiThemeSeg"></div></div>
   </main>
  </div>
 </div>
@@ -2668,7 +2793,7 @@ function page(i){
  if(LB>=0||ED)return;
  const from=PG;PG=i;
  $('nav').style.setProperty('--i',i);document.querySelectorAll('#nav .sg').forEach((b,j)=>b.classList.toggle('on',j==i));
- swapTo([$('body'),$('shots'),$('audio'),$('notes'),$('setp')],from,i,'p');if(i==1)galleryRefresh();if(i==2)aInit();if(i==3)setTimeout(()=>window.HelpyNotes?.refresh(),170)}
+ swapTo([$('body'),$('shots'),$('audio'),$('notes'),$('setp'),$('personal')],from,i,'p');if(i==1)galleryRefresh();if(i==2)aInit();if(i==3)setTimeout(()=>window.HelpyNotes?.refresh(),170)}
 function renderKeys(){
  const names={region:'Region screenshot',full:'Full screen screenshot'};
  for(const k of ['region','full']){const b=ST[k];
@@ -2679,7 +2804,25 @@ function renderKeys(){
 async function saveST(){ST.enabled=$('sen').checked;ST=await api().set_settings(ST);renderKeys()}
 function mod(k,m){ST[k][m]=!ST[k][m];saveST()}
 function capKey(k){CAPK=k;const b=document.querySelector(`#krow_${k} .key`);b.textContent='Press a key…';b.classList.add('cap')}
-function renderSet(){renderClipboard();renderSnd();applyTheme();renderFmt();renderEffects();applyLite();$('s_start').checked=!!ST.startup;$('s_start').disabled=!ST.startup_available;$('s_startnote').textContent=ST.startup_available?'Helpy starts hidden in the tray when you sign in.':'Only available in the built .exe. Running the .pyw never registers a startup entry.';$('s_game').checked=ST.game_mode!==false;$('s_notify').checked=ST.notify!==false}
+async function saveEmoji(){ST.emoji_enabled=$('s_emoji').checked;try{ST=await api().set_settings(ST)}catch(e){$('s_emoji').checked=!ST.emoji_enabled;ST.emoji_enabled=$('s_emoji').checked;toast('Could not save emoji settings',true)}}
+function renderSet(){$('s_emoji').checked=!!ST.emoji_enabled;renderRegionScope();renderClipboard();renderSnd();applyTheme();renderFmt();renderEffects();applyLite();$('s_start').checked=!!ST.startup;$('s_start').disabled=!ST.startup_available;$('s_startnote').textContent=ST.startup_available?'Helpy starts hidden in the tray when you sign in.':'Only available in the built .exe. Running the .pyw never registers a startup entry.';$('s_game').checked=ST.game_mode!==false;$('s_notify').checked=ST.notify!==false}
+async function renderRegionScope(){
+ const scope=ST.region_scope||'all',seg=$('regionScopeSeg');
+ seg.style.setProperty('--i',['all','focused','selected'].indexOf(scope));
+ seg.querySelectorAll('button').forEach(b=>{const on=b.dataset.scope===scope;b.classList.toggle('on',on);b.setAttribute('aria-pressed',String(on))});
+ const list=$('regionMonitorList');list.replaceChildren();list.hidden=scope!=='selected';
+ if(list.hidden)return;
+ try{const monitors=await api().capture_monitors();if(ST.region_scope!=='selected')return;
+ for(const m of monitors){const row=document.createElement('label');row.className='sl';const input=document.createElement('input');input.type='checkbox';input.value=m.id;input.checked=(ST.region_monitors||[]).includes(m.id);input.onchange=()=>saveRegionScope();row.append(document.createTextNode(m.id+(m.primary?' (Primary)':'')),input);list.append(row)}
+ }catch(e){list.textContent='Could not list monitors.'}
+}
+async function saveRegionScope(scope){
+ if(scope)ST.region_scope=scope;
+ const checks=[...$('regionMonitorList').querySelectorAll('input:checked')];
+ if(!scope)ST.region_monitors=checks.map(x=>x.value);
+ try{const saved=await api().set_settings(ST);ST={...ST,region_scope:saved.region_scope,region_monitors:saved.region_monitors}}catch(e){toast('Could not save monitor settings',true)}
+ renderRegionScope();
+}
 let clipboardSaving=false;
 function renderClipboard(){$('s_clipboard').checked=!!ST.clipboard_enabled;const limit=ST.clipboard_limit||100,seg=$('clipboardLimitSeg');seg.style.setProperty('--i',Math.max(0,[25,100,500].indexOf(limit)));seg.querySelectorAll('button').forEach(b=>{const active=Number(b.dataset.limit)===limit;b.classList.toggle('on',active);b.setAttribute('aria-pressed',String(active));b.disabled=clipboardSaving});$('s_clipboard').disabled=clipboardSaving}
 async function saveClipboard(limit){if(clipboardSaving)return;const previous={...ST},desired={...ST,clipboard_enabled:$('s_clipboard').checked,clipboard_limit:limit??ST.clipboard_limit??100};clipboardSaving=true;ST=desired;renderClipboard();$('s_clipboard_status').textContent='Saving…';try{const saved=await api().set_settings(desired);ST={...ST,clipboard_enabled:saved.clipboard_enabled,clipboard_limit:saved.clipboard_limit};$('s_clipboard_status').textContent=ST.clipboard_enabled?'Clipboard history is on. Press Win+V to open it.':'Clipboard history is off. Saved items are kept.';try{const r=await api().clipboard_status();if(r.status)$('s_clipboard_status').textContent=r.status}catch(e){}}catch(e){ST={...ST,clipboard_enabled:previous.clipboard_enabled,clipboard_limit:previous.clipboard_limit};$('s_clipboard_status').textContent='Could not save clipboard settings. Please try again.'}finally{clipboardSaving=false;renderClipboard()}}
@@ -2712,6 +2855,20 @@ document.addEventListener('keydown',async e=>{
  if(want&&!ST[k].vk)toast('Add a modifier (Win, Ctrl, Alt or Shift) for that key.',true);renderKeys()},true);
 async function chooseFolder(){ST=await api().pick_folder();renderKeys();galleryRefresh()}
 var GALL={q:'',sort:'new',sel:false,picked:new Set(),anchor:null},TH=new Map(),GQT=null,SDT=null;
+const thumbPending=new Map(),thumbQueue=[];let thumbActive=0;
+function galleryThumb(key,path){
+ if(TH.has(key)){const src=TH.get(key);TH.delete(key);TH.set(key,src);return Promise.resolve(src)}
+ if(thumbPending.has(key))return thumbPending.get(key);
+ const promise=new Promise((resolve,reject)=>{thumbQueue.push({key,path,resolve,reject})});
+ thumbPending.set(key,promise);pumpThumbs();return promise;
+}
+function pumpThumbs(){
+ while(thumbActive<4&&thumbQueue.length){const job=thumbQueue.shift();thumbActive++;
+  Promise.resolve().then(()=>api().thumb(job.path)).then(src=>{
+   if(src){TH.set(job.key,src);while(TH.size>96)TH.delete(TH.keys().next().value)}job.resolve(src);
+  },job.reject).finally(()=>{thumbPending.delete(job.key);thumbActive--;pumpThumbs()});
+ }
+}
 async function galleryRefresh(){
  const d=await api().gallery_list();G=d;G.all=d.items;setBadge(G.unseen);applyView()}
 function applyView(){
@@ -2731,7 +2888,7 @@ function renderGrid(){
  IO=new IntersectionObserver(es=>es.forEach(async e=>{
   if(!e.isIntersecting)return;IO.unobserve(e.target);
   const x=G.items[+e.target.dataset.i];if(!x)return;const key=x.path+'|'+x.mtime;
-  try{let src=TH.get(key);if(!src){src=await api().thumb(x.path);TH.set(key,src)}
+  try{const src=await galleryThumb(key,x.path);if(!src||!e.target.isConnected)return;
    e.target.querySelector('img').src=src;e.target.classList.add('ld')}catch(_){}
  }),{root:$('gmain'),rootMargin:'400px'});
  g.querySelectorAll('.tile').forEach(t=>IO.observe(t))}
@@ -3103,12 +3260,23 @@ async function checkUpd(manual){
 
 /* ---- theme: Auto follows Windows, Light/Dark override it ---- */
 function applyTheme(){
- const t=(ST&&ST.theme)||'auto',r=document.documentElement;
+ const t=ST?.theme||'auto',r=document.documentElement;
  if(t==='auto')r.removeAttribute('data-theme');else r.setAttribute('data-theme',t);
- const i={auto:0,light:1,dark:2}[t]??0,sg=$('themeSeg');sg.style.setProperty('--i',i);sg.querySelectorAll('.sg').forEach((b,j)=>b.classList.toggle('on',j==i))}
-function setTheme(v){
+ const values=['auto','light','dark','amoled'];
+ for(const [key,id] of [['theme','themeSeg'],['clipboard_theme','clipboardThemeSeg'],['emoji_theme','emojiThemeSeg']]){
+  const sg=$(id),i=Math.max(0,values.indexOf(ST?.[key]||'auto'));
+  if(!sg.children.length){const thumb=document.createElement('div');thumb.className='thumb';thumb.setAttribute('aria-hidden','true');sg.append(thumb);
+   values.forEach(v=>{const b=document.createElement('button');b.className='sg';b.textContent=v==='amoled'?'AMOLED':v[0].toUpperCase()+v.slice(1);b.onclick=()=>setTheme(key,v);sg.append(b)})}
+  sg.style.setProperty('--i',i);sg.querySelectorAll('.sg').forEach((b,j)=>{b.classList.toggle('on',j===i);b.setAttribute('aria-pressed',String(j===i))});
+ }
+}
+let themeSaving=false;
+async function setTheme(key,v){
+ if(themeSaving||ST[key]===v)return;
  if(!LITE){const r=document.documentElement;r.classList.add('tflip');setTimeout(()=>r.classList.remove('tflip'),450)}
- ST.theme=v;applyTheme();api().set_settings(ST).then(r=>{ST=r})}
+ const previous=ST[key];themeSaving=true;ST[key]=v;applyTheme();
+ try{ST=await api().set_settings(ST);applyTheme()}catch(e){ST[key]=previous;applyTheme();toast('Could not save theme',true)}finally{themeSaving=false}
+}
 /* ---- saved image format ---- */
 function renderFmt(){
  const f=ST.img_format||'png',q=ST.img_quality??92,i={png:0,jpg:1,webp:2}[f]??0,sg=$('fmtSeg');
@@ -3212,11 +3380,24 @@ function mkDD(root,onPick){
 
 /* ---- audio: serialized controls, monitoring, and recording playback ---- */
 var AU={dev:null,devs:[],rec:false,monitor:false,transition:false,poll:null,busy:false,hist:[],sm:-90,pk:-90,pkT:0,url:null,dd:null,ready:false,loading:false};
+let audioRecoveryTimer=null;
+function recoverAudioDevice(name,message){
+ clearTimeout(audioRecoveryTimer);
+ const retry=async()=>{
+  if(AU.rec||AU.monitor||AU.transition||AU.loading||PG!==2){audioRecoveryTimer=setTimeout(retry,5000);return}
+  await aInit(true);
+  const found=AU.devs.find(d=>d.name===name);
+  if(found){AU.dev=found;aFillDev();$('amsg').textContent=message+' Microphone reconnected. Start listening when ready.';return}
+  $('amsg').textContent=message+' Waiting for the microphone to reconnect.';
+  audioRecoveryTimer=setTimeout(retry,5000);
+ };
+ audioRecoveryTimer=setTimeout(retry,3000);
+}
 const fmtT=s=>{s=Math.floor(Number.isFinite(s)?s:0);return Math.floor(s/60)+':'+String(s%60).padStart(2,'0')};
 function aUi(){
  $('arec').classList.toggle('on',AU.rec);$('arect').textContent=AU.rec?'Stop recording':'Start recording';
  $('arec').disabled=AU.loading||AU.transition||AU.monitor||!AU.dev;
- $('amon').disabled=AU.loading||AU.transition||AU.rec||!AU.dev;$('amon').textContent=AU.monitor?'Stop listening':'Start listening';
+ $('amon').disabled=AU.transition||AU.rec||(!AU.monitor&&(AU.loading||!AU.dev));$('amon').textContent=AU.monitor?'Stop listening':'Start listening';
  $('arefresh').disabled=AU.loading||AU.transition||AU.rec||AU.monitor;$('arefresh').textContent=AU.loading?'Refreshing…':'Refresh devices';
  $('adelay').disabled=AU.monitor||AU.rec||AU.transition;
  for(const id of ['aplaybtn','asave','adiscard'])$(id).disabled=AU.transition||AU.rec||AU.monitor;
@@ -3260,6 +3441,7 @@ async function aPoll(){
  $('adb').textContent=AU.sm<=-89?'−∞':Math.round(AU.sm);$('atime').textContent=fmtT(r.secs);
  AU.hist.push(pct(r.level));if(AU.hist.length>400)AU.hist.shift();if(PG===2)aDraw();
  if(r.error||r.warning)$('amsg').textContent=r.error||r.warning;
+ if(r.error)AU.deviceError=r.error;
  stop=r.full||(!r.rec&&!r.monitor);
  }catch(e){$('amsg').textContent='Audio connection interrupted: '+String(e)}finally{AU.busy=false}
  if(stop)aStop();
@@ -3280,7 +3462,8 @@ async function aStop(){
  const wasMonitor=AU.monitor;
  try{
  const r=await api().audio_stop();
- if(!r.ok){$('amsg').textContent=r.msg;const state=await api().audio_level();AU.rec=state.rec;AU.monitor=state.monitor;if(AU.rec||AU.monitor)AU.poll=setInterval(aPoll,100);return}
+ if(!r.ok){$('amsg').textContent=r.msg;const state=await api().audio_level();AU.rec=state.rec;AU.monitor=state.monitor;
+  if(AU.rec||AU.monitor)AU.poll=setInterval(aPoll,100);else AU.deviceError=r.msg;return}
  AU.rec=false;AU.monitor=false;
  $('afill').style.clipPath='inset(0 100% 0 0)';$('apeak').style.opacity=0;$('adb').textContent='−∞';
  if(wasMonitor)return;
@@ -3294,7 +3477,11 @@ async function aStop(){
  $('atime').textContent=fmtT(r.secs);$('ainfo').textContent=`${fmtT(r.secs)} · ${(r.rate/1000).toFixed(1)} kHz · mono · ${(r.size/1048576).toFixed(1)} MB`;
  if(r.silent)$('amsg').textContent='This recording is silent. Check microphone mute and Windows microphone permissions.';
  $('ares').style.display='';
- }catch(e){$('amsg').textContent=String(e)}finally{AU.transition=false;$('astat').textContent='';aUi()}
+ }catch(e){$('amsg').textContent=String(e)}finally{
+ AU.transition=false;$('astat').textContent='';aUi();
+ if(AU.deviceError&&!AU.rec&&!AU.monitor){const message=AU.deviceError;AU.deviceError=null;
+  recoverAudioDevice(AU.dev?.name,message)}
+ }
 }
 function aPlay(){const a=$('aplay');if(AU.rec||AU.monitor)return;if(a.paused)a.play().catch(e=>{$('amsg').textContent=String(e)});else a.pause()}
 function aSeek(value){const a=$('aplay');if(Number.isFinite(a.duration))a.currentTime=Number(value)/1000*a.duration}
@@ -3392,6 +3579,9 @@ def quit_app(confirmed=False):
     if not confirmed:
         return request_app_exit("quit")
     EXIT_CONFIRMED = True
+    if EMOJI and EMOJI.window:
+        EMOJI.closing = True
+        EMOJI.window.destroy()
     if CLIPBOARD:
         CLIPBOARD.close()
     REGION_SELECTOR.close()
@@ -3427,6 +3617,7 @@ def build_tray():
     menu = pystray.Menu(
         pystray.MenuItem("Open Helpy", lambda icon, item: show_window(), default=True),
         pystray.MenuItem("Clipboard history", lambda icon, item: CLIPBOARD.open() if CLIPBOARD else None),
+        pystray.MenuItem("Emoji picker", lambda icon, item: EMOJI.open() if EMOJI else None),
         pystray.MenuItem("Screenshot (region)", lambda icon, item: threading.Thread(target=take, args=("region",), daemon=True).start()),
         pystray.MenuItem("Screenshot (full screen)", lambda icon, item: threading.Thread(target=take, args=("full",), daemon=True).start()),
         pystray.MenuItem("Presets", pystray.Menu(presets_menu)),
@@ -3437,8 +3628,21 @@ def build_tray():
     return pystray.Icon("Helpy", img, "Helpy", menu)
 
 
+def start_tray():
+    """Explicitly show the icon once the native tray backend is ready."""
+    def setup(icon):
+        try:
+            icon.visible = True
+        except Exception:
+            show_window()
+    try:
+        TRAY.run_detached(setup=setup)
+    except Exception:
+        show_window()
+
+
 def main():
-    global WINDOW, TRAY, FILE_SERVER, CLIPBOARD
+    global WINDOW, TRAY, FILE_SERVER, CLIPBOARD, EMOJI
     ap = argparse.ArgumentParser()
     ap.add_argument("--apply", metavar="PRESET", help="apply a saved preset and exit")
     ap.add_argument("--minimized", action="store_true", help="start hidden in the tray")
@@ -3478,9 +3682,21 @@ def main():
                                    background_color="#1c1c1e", hidden=a.minimized)
     WINDOW.events.closing += on_window_closing
     CLIPBOARD = ClipboardService(load_settings(), resource_path)
+    EMOJI = EmojiWebPanel(resource_path('assets', 'emoji-test.txt'), os.path.join(os.path.dirname(SETTINGS_FILE), 'emoji.json'))
+    EMOJI.placement = CLIPBOARD.native.placement
+    EMOJI.clipboard = CLIPBOARD.native
+    clipboard_foreground = CLIPBOARD.native.foreground
+    def picker_foreground(hwnd):
+        clipboard_foreground(hwnd)
+        EMOJI.foreground_changed(hwnd)
+    CLIPBOARD.native.foreground = picker_foreground
+    EMOJI.enabled = load_settings().get('emoji_enabled', False)
+    EMOJI.theme = load_settings().get('emoji_theme', 'auto')
+    EMOJI.start()
+    EMOJI.create_panel(webview, Path(resource_path('assets', 'emoji.html')).read_text(encoding='utf-8'))
     CLIPBOARD.create_panel(webview)
     TRAY = build_tray()
-    TRAY.run_detached()
+    start_tray()
     update_badge(False)
     start_hook()
     threading.Thread(target=display_watcher, daemon=True).start()

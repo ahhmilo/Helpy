@@ -2,16 +2,23 @@
 
 # Helpy
 
-Current version: **v1.4.6**.
+Current version: **v1.5.0**.
 
 A Windows utility for display controls, screenshots, audio recording, and local text files. Built with Python, native Windows APIs, and an HTML/CSS/JavaScript interface in pywebview.
 
 ## Features
 
+### Emoji picker
+
+- Enable **Settings → Emoji picker** to use Helpy with Win+. or Win+; while it runs. The tray also opens the picker.
+- Search the bundled Unicode emoji names or browse categories. Recent items, favorites and the selected skin tone are saved locally. Right-click an emoji to toggle its favorite status.
+- Use arrow keys and Enter to select, or Escape to close. Helpy inserts into the previous app when Windows allows it. If insertion fails, it copies the emoji for manual pasting.
+- Windows may reserve the shortcuts in some configurations. Emoji appearance depends on the fonts available in the destination app.
+
 ### Clipboard history
 
 - Enable **Settings → Clipboard history → Enable clipboard history (Win+V)** to collect future text and image copies and use Helpy's floating history panel. This is off by default and does not change Windows clipboard settings or import Windows history.
-- The panel opens near the text caret when available, otherwise beside the pointer, within the monitor's usable area. It is positioned before becoming visible, so reopening does not flash at its previous location. It follows Helpy's theme and animation preferences.
+- The panel opens near the text caret when available, otherwise beside the pointer, within the monitor's usable area. It is positioned before becoming visible, so reopening does not flash at its previous location. Its theme is configured separately under Personalization.
 - Search copied text, pin items, delete individual entries, or clear history. Clear preserves pins unless **Include pinned items** is selected. Identical copies reuse their entry and move it to the top.
 - Click an item or use arrow keys and Enter to paste into the previous app. **Copy** places it on the clipboard for manual pasting. Escape, Win+V again, or clicking outside dismisses the panel.
 - Automatic paste depends on Windows focus and input permissions. When it cannot be completed, the item remains copied and Helpy prompts you to paste manually. Elevated apps and restricted games may require this fallback.
@@ -69,6 +76,9 @@ Unsaved tabs are kept in memory, not restored after a crash or Windows shutdown.
 
 ### Screenshots and editing
 
+- Full screen capture uses the monitor containing the focused window. Under Settings, region capture can use all displays, the focused display, or specific selected displays. The pointer stays within enabled displays when a restricted mode is selected. Excluded displays appear black in a selection spanning them.
+- The region monitor selector offers **All monitors**, **Focused**, and **Choose monitors**. Region previews reuse the captured image and coalesce pointer redraws while dragging.
+
 Region selection uses a white crosshair outlined in black for visibility against light and dark content.
 
 - Rebindable region and full-screen shortcuts; region capture defaults to `Win+Shift+S`.
@@ -86,6 +96,8 @@ Region selection uses a white crosshair outlined in black for visibility against
 
 ### Audio
 
+- If a microphone disconnects during listening or recording, Helpy stops the session and checks for the microphone to reconnect while the Audio tab is open. Start listening again when ready. **Refresh devices** also rescans manually.
+
 Live microphone playback has a 0–100% volume slider that works while listening. Zero mutes monitoring without changing recordings. The level resets to 100% when Helpy restarts.
 
 - Select a microphone, record, and play back audio.
@@ -94,12 +106,12 @@ Live microphone playback has a 0–100% volume slider that works while listening
 - Play/pause, seek, adjust playback volume, and save recordings with **Save WAV…**.
 - **Live microphone playback** lets you listen without recording. Choose 0, 1, 2, 3, 4, or 5 seconds of added delay before starting. Stop listening to change the delay or start a recording. Playback uses the default output device on the microphone's audio host; use headphones to avoid feedback. Zero adds no intentional delay but still includes device latency.
 - Microphone monitoring never writes a recording and preserves the previous recording for playback or saving.
-- In v1.4.3, **Refresh devices** rescans connected microphones without restarting Helpy. The list also refreshes when returning to the Audio tab, retaining the selected microphone when available. Stop recording or listening before refreshing; active audio sessions are protected from device-list resets.
+- **Refresh devices** rescans connected microphones without restarting Helpy. The list also refreshes when returning to the Audio tab, retaining the selected microphone when available. Stop recording or listening before refreshing; active audio sessions are protected from device-list resets.
 - Native Windows recording path, compatible with microphone processing configured through Equalizer APO.
 
 ### Appearance and performance
 
-- Automatic Windows theme, light, or dark appearance.
+- The Personalization tab provides independent Auto, Light, Dark and AMOLED themes for Helpy, clipboard history and the emoji picker. Auto follows Windows.
 - Separate switches for interface animations, smooth scrolling, smooth text cursor movement, background blur, and shadows.
 - A low-end preset turns off those visual effects together; each can be turned back on independently.
 - Existing low-end settings migrate to the individual switches.
